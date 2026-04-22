@@ -11,8 +11,12 @@ class ADOExtractor:
         self.org = org
         self.project = project
 
+        self.base_path = f"{self.org}/{self.project}"
+
         self.client = APIClient(
-            base_url="https://dev.azure.com", token=token, auth_type="basic"
+            base_url="https://dev.azure.com",
+            token=token,
+            auth_type="basic",
         )
 
         self.data_dir = "data"
@@ -21,16 +25,8 @@ class ADOExtractor:
     def extract_all(self):
         pipelines = self._get_pipelines()
 
-        env_rows = []
-        var_rows = []
-        secret_rows = []
-
-        for p in pipelines:
-            pid = p["pipeline_id"]
-
-            env_rows += self._get_environments(pid)
-            var_rows += self._get_variables(pid)
-            secret_rows += self._get_secrets(pid)
+        env_rows = self._get_environments()
+        var_rows, secret_rows = self._get_variable_groups()
 
         self._write_csv("pipelines.csv", pipelines)
         self._write_csv("environments.csv", env_rows)
@@ -38,7 +34,7 @@ class ADOExtractor:
         self._write_csv("secrets.csv", secret_rows)
 
     def _get_pipelines(self):
-        url = f"{self.project}/_apis/pipelines?api-version=7.1"
+        url = f"{self.base_path}/_apis/pipelines?api-version=7.1"
         res = self.client.get(url)
 
         items = []
@@ -52,14 +48,14 @@ class ADOExtractor:
                     "project": self.project,
                     "pipeline_id": p.get("id"),
                     "pipeline_name": p.get("name"),
-                    "repo_name": self._repo_name(p),
+                    "repo_name": "",
                 }
             )
 
         return items
 
-    def _get_environments(self, pipeline_id):
-        url = f"{self.project}/_apis/pipelines/{pipeline_id}/environments?api-version=7.1-preview.1"
+    def _get_environments(self):
+        url = f"{self.base_path}/_apis/distributedtask/environments?api-version=7.1"
         res = self.client.get(url)
 
         items = []
@@ -71,66 +67,50 @@ class ADOExtractor:
                 {
                     "org": self.org,
                     "project": self.project,
-                    "pipeline_id": pipeline_id,
+                    "pipeline_id": "",
                     "env_name": e.get("name"),
                 }
             )
 
         return items
 
-    def _get_variables(self, pipeline_id):
-        url = f"{self.project}/_apis/pipelines/{pipeline_id}/variables?api-version=7.1-preview.1"
+    def _get_variable_groups(self):
+        url = f"{self.base_path}/_apis/distributedtask/variablegroups?api-version=7.1"
         res = self.client.get(url)
 
-        items = []
-        if not res or "variables" not in res:
-            return items
+        vars_ = []
+        secrets = []
 
-        for name, var in res["variables"].items():
-            items.append(
-                {
+        if not res or "value" not in res:
+            return vars_, secrets
+
+        for vg in res["value"]:
+            for name, v in vg.get("variables", {}).items():
+                base = {
                     "org": self.org,
                     "project": self.project,
-                    "pipeline_id": pipeline_id,
-                    "level": "repo",
+                    "pipeline_id": "",
                     "env_name": "",
-                    "var_name": name,
-                    "var_value": var.get("value"),
                 }
-            )
 
-        return items
+                if v.get("isSecret"):
+                    secrets.append(
+                        {
+                            **base,
+                            "secret_name": name,
+                        }
+                    )
+                else:
+                    vars_.append(
+                        {
+                            **base,
+                            "var_name": name,
+                            "var_value": v.get("value"),
+                            "level": "repo",
+                        }
+                    )
 
-    def _get_secrets(self, pipeline_id):
-        url = f"{self.project}/_apis/pipelines/{pipeline_id}/variables?api-version=7.1-preview.1"
-        res = self.client.get(url)
-
-        items = []
-        if not res or "variables" not in res:
-            return items
-
-        for name, var in res["variables"].items():
-            if var.get("isSecret"):
-                items.append(
-                    {
-                        "org": self.org,
-                        "project": self.project,
-                        "pipeline_id": pipeline_id,
-                        "level": "repo",
-                        "env_name": "",
-                        "secret_name": name,
-                    }
-                )
-
-        return items
-
-    def _repo_name(self, pipeline):
-        try:
-            return (
-                pipeline.get("configuration", {}).get("repository", {}).get("name", "")
-            )
-        except:
-            return ""
+        return vars_, secrets
 
     def _write_csv(self, filename, rows):
         path = os.path.join(self.data_dir, filename)
@@ -138,7 +118,9 @@ class ADOExtractor:
         if not rows:
             return
 
+        keys = sorted({k for r in rows for k in r.keys()})
+
         with open(path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=rows[0].keys(), delimiter="|")
+            writer = csv.DictWriter(f, fieldnames=keys, delimiter="|")
             writer.writeheader()
             writer.writerows(rows)
