@@ -118,7 +118,28 @@ class ADOExtractor:
         if not rows:
             return
 
-        keys = sorted({k for r in rows for k in r.keys()})
+        if filename == "pipelines.csv":
+            keys = ["org", "project", "pipeline_id", "pipeline_name", "repo_name"]
+
+        elif filename == "environments.csv":
+            keys = ["env_name", "org", "project", "pipeline_id"]
+
+        elif filename == "variables.csv":
+            keys = [
+                "org",
+                "project",
+                "pipeline_id",
+                "env_name",
+                "var_name",
+                "var_value",
+                "level",
+            ]
+
+        elif filename == "secrets.csv":
+            keys = ["org", "project", "pipeline_id", "env_name", "secret_name"]
+
+        else:
+            keys = sorted({k for r in rows for k in r.keys()})
 
         with open(path, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=keys, delimiter="|")
