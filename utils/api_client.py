@@ -1,6 +1,9 @@
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from requests.auth import HTTPBasicAuth
 import urllib3
+import time
 
 urllib3.disable_warnings()
 
@@ -8,29 +11,51 @@ urllib3.disable_warnings()
 class APIClient:
     """
     Client HTTP generico condiviso.
-    Wrappa le chiamate API indipendentemente dalla sorgente.
-    Restituisce sempre un dizionario Python.
-
-    Uso per GitHub:
-        client = APIClient("https://api.github.com", token, auth_type="bearer")
-
-    Uso per ADO:
-        client = APIClient("https://dev.azure.com", token, auth_type="basic")
+    Supporta GitHub (bearer) e ADO (basic).
+    Gestisce retry, backoff esponenziale e rate limit.
     """
 
-    def __init__(self, base_url: str, token: str, auth_type: str = "bearer"):
-        """
-        base_url  : es. https://api.github.com
-        token     : Personal Access Token
-        auth_type : "bearer" per GitHub | "basic" per ADO
-        """
+    NON_RETRYABLE = {
+        401: "Token non valido o scaduto",
+        403: "Permessi insufficienti",
+        404: "Risorsa non trovata",
+        422: "Dati non validi"
+    }
+
+    RETRYABLE = [429, 500, 502, 503]
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        auth_type: str = "bearer",
+        max_retries: int = 3,
+        backoff_factor: float = 1.0,
+        timeout: tuple = (10, 30)
+    ):
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.auth_type = auth_type
+        self.timeout = timeout
+        self.session = self._build_session(max_retries, backoff_factor)
 
     # ------------------------------------------------------------------
     # METODI PRIVATI
     # ------------------------------------------------------------------
+
+    def _build_session(self, max_retries: int, backoff_factor: float) -> requests.Session:
+        session = requests.Session()
+        retry = Retry(
+            total=max_retries,
+            backoff_factor=backoff_factor,
+            status_forcelist=self.RETRYABLE,
+            allowed_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+            raise_on_status=False
+        )
+        adapter = HTTPAdapter(max_retries=retry)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        return session
 
     def _get_headers(self) -> dict:
         if self.auth_type == "bearer":
@@ -54,32 +79,28 @@ class APIClient:
     def _log(self, method: str, url: str, status: int):
         print(f"[{method}] {url} -> {status}")
 
-    def _handle_response(self, response: requests.Response, method: str) -> dict | bool | None:
-        self._log(method, response.url, response.status_code)
+    def _handle_rate_limit(self, response: requests.Response):
+        remaining = response.headers.get("X-RateLimit-Remaining")
+        reset_time = response.headers.get("X-RateLimit-Reset")
+        if remaining is not None and int(remaining) < 10:
+            if reset_time:
+                wait = int(reset_time) - int(time.time())
+                if wait > 0:
+                    print(f"  [RATE LIMIT] Remaining: {remaining} — aspetto {wait}s")
+                    time.sleep(wait)
 
+    def _handle_response(self, response: requests.Response, method: str):
+        self._log(method, response.url, response.status_code)
+        self._handle_rate_limit(response)
         if response.status_code in [200, 201]:
             return response.json() if response.text else {}
-
         if response.status_code == 204:
             return True
-
-        if response.status_code == 401:
-            print(f"  [ERROR] Token non valido o scaduto")
+        error_msg = self.NON_RETRYABLE.get(response.status_code)
+        if error_msg:
+            print(f"  [ERROR {response.status_code}] {error_msg}")
             return None
-
-        if response.status_code == 403:
-            print(f"  [ERROR] Permessi insufficienti")
-            return None
-
-        if response.status_code == 404:
-            print(f"  [ERROR] Risorsa non trovata: {response.url}")
-            return None
-
-        if response.status_code == 422:
-            print(f"  [ERROR] Dati non validi: {response.text}")
-            return None
-
-        print(f"  [ERROR] Errore inatteso {response.status_code}: {response.text}")
+        print(f"  [ERROR] Inatteso {response.status_code}: {response.text}")
         return None
 
     def _build_url(self, endpoint: str) -> str:
@@ -91,60 +112,60 @@ class APIClient:
 
     def get(self, endpoint: str, params: dict = None) -> dict | None:
         url = self._build_url(endpoint)
-        response = requests.get(
+        response = self.session.get(
             url,
             headers=self._get_headers(),
             auth=self._get_auth(),
             params=params,
             verify=False,
-            timeout=30
+            timeout=self.timeout
         )
         return self._handle_response(response, "GET")
 
     def post(self, endpoint: str, body: dict = None) -> dict | None:
         url = self._build_url(endpoint)
-        response = requests.post(
+        response = self.session.post(
             url,
             headers=self._get_headers(),
             auth=self._get_auth(),
             json=body or {},
             verify=False,
-            timeout=30
+            timeout=self.timeout
         )
         return self._handle_response(response, "POST")
 
     def put(self, endpoint: str, body: dict = None) -> dict | None:
         url = self._build_url(endpoint)
-        response = requests.put(
+        response = self.session.put(
             url,
             headers=self._get_headers(),
             auth=self._get_auth(),
             json=body or {},
             verify=False,
-            timeout=30
+            timeout=self.timeout
         )
         return self._handle_response(response, "PUT")
 
     def patch(self, endpoint: str, body: dict = None) -> dict | None:
         url = self._build_url(endpoint)
-        response = requests.patch(
+        response = self.session.patch(
             url,
             headers=self._get_headers(),
             auth=self._get_auth(),
             json=body or {},
             verify=False,
-            timeout=30
+            timeout=self.timeout
         )
         return self._handle_response(response, "PATCH")
 
     def delete(self, endpoint: str) -> bool:
         url = self._build_url(endpoint)
-        response = requests.delete(
+        response = self.session.delete(
             url,
             headers=self._get_headers(),
             auth=self._get_auth(),
             verify=False,
-            timeout=30
+            timeout=self.timeout
         )
         result = self._handle_response(response, "DELETE")
         return result is not None
