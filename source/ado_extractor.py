@@ -18,7 +18,7 @@ class ADOExtractor:
     - pipelines.csv    : pipeline_id | pipeline_name | repo_name | pipeline_type
     - environments.csv : repo_name | env_name
     - variables.csv    : repo_name | level | env_name | variable_group_id | variable_group_name | var_name | var_value | needs_review
-    - secrets.csv      : repo_name | level | env_name | variable_group_id | variable_group_name | secret_name | needs_review
+    - secrets.csv      : repo_name | level | env_name | variable_group_id | variable_group_name | secret_name
     """
 
     def __init__(self, token: str, org: str, project: str):
@@ -49,8 +49,9 @@ class ADOExtractor:
         print("-" * 40)
 
         pipelines = self._get_pipelines()
-        env_rows = self._get_environments()
-        var_rows, secret_rows = self._get_variable_groups(pipelines)
+        all_repos = self._get_all_repo_names(pipelines)
+        env_rows = self._get_environments(all_repos)
+        var_rows, secret_rows = self._get_variable_groups(all_repos)
 
         self._write_csv("pipelines.csv", pipelines,
             ["pipeline_id", "pipeline_name", "repo_name", "pipeline_type"])
@@ -59,7 +60,11 @@ class ADOExtractor:
         self._write_csv("variables.csv", var_rows,
             ["repo_name", "level", "env_name", "variable_group_id", "variable_group_name", "var_name", "var_value", "needs_review"])
         self._write_csv("secrets.csv", secret_rows,
-            ["repo_name", "level", "env_name", "variable_group_id", "variable_group_name", "secret_name", "needs_review"])
+            ["repo_name", "level", "env_name", "variable_group_id", "variable_group_name", "secret_name"])
+
+        needs_review_count = len([v for v in var_rows if v.get("needs_review") == "TRUE"])
+        if needs_review_count:
+            print(f"\n[ATTENZIONE] {needs_review_count} variables duplicate su tutte le repo — verificare repo_name nel CSV.")
 
     # ------------------------------------------------------------------
     # METODI PRIVATI — PAGINAZIONE
@@ -163,10 +168,41 @@ class ADOExtractor:
         detail = self.client.get(url) or {}
         return [vg.get("name", "") for vg in detail.get("variableGroups", [])]
 
+    def _get_inline_variables(self, detail: dict, repo_name: str) -> list:
+        """
+        Estrae le variabili inline definite direttamente nella pipeline.
+        Skippa system.debug e variabili senza valore.
+        """
+        rows = []
+        variables = detail.get("variables", {})
+        for name, v in variables.items():
+            # skippa variabili di sistema
+            if name.startswith("system."):
+                continue
+            value = v.get("value", "")
+            is_secret = v.get("isSecret", False)
+
+            if is_secret:
+                continue  # i secrets inline li gestiamo separatamente
+
+            if not value:
+                continue
+
+            rows.append({
+                "repo_name": repo_name,
+                "level": "repo",
+                "env_name": "",
+                "variable_group_id": "",
+                "variable_group_name": "inline",
+                "var_name": name,
+                "var_value": value.strip('"'),
+                "needs_review": "FALSE",
+            })
+        return rows
+
     def _get_all_repo_names(self, pipelines: list) -> list:
-        """Restituisce tutte le repo uniche del progetto dalle pipeline"""
-        repos = list({p["repo_name"] for p in pipelines if p.get("repo_name")})
-        return repos
+        """Restituisce tutte le repo uniche del progetto"""
+        return list({p["repo_name"] for p in pipelines if p.get("repo_name")})
 
     def _get_pipelines(self) -> list:
         print("[1/4] Estrazione pipeline...")
@@ -174,6 +210,8 @@ class ADOExtractor:
         raw = self._get_all_pages(url)
 
         items = []
+        self._inline_vars = []  # accumula variabili inline di tutte le pipeline
+
         for p in raw:
             pipeline_id = p.get("id")
 
@@ -200,6 +238,10 @@ class ADOExtractor:
                 if g not in self._vg_to_repo:
                     self._vg_to_repo[g] = repo_name
 
+            # variabili inline della pipeline
+            inline = self._get_inline_variables(detail, repo_name)
+            self._inline_vars.extend(inline)
+
             items.append({
                 "pipeline_id": pipeline_id,
                 "pipeline_name": p.get("name"),
@@ -213,28 +255,34 @@ class ADOExtractor:
     # METODI PRIVATI — ENVIRONMENTS
     # ------------------------------------------------------------------
 
-    def _get_environments(self) -> list:
+    def _get_environments(self, all_repos: list) -> list:
+        """
+        Estrae tutti gli environments e li duplica su tutte le repo del progetto.
+        ADO non collega direttamente environments a repo.
+        """
         print("[2/4] Estrazione environments...")
         url = f"{self.base_path}/_apis/distributedtask/environments?api-version=7.1"
         raw = self._get_all_pages(url)
 
         items = []
+        target_repos = all_repos if all_repos else [""]
+
         for e in raw:
-            items.append({
-                "repo_name": "",
-                "env_name": e.get("name"),
-            })
+            env_name = e.get("name")
+            for repo in target_repos:
+                items.append({
+                    "repo_name": repo,
+                    "env_name": env_name,
+                })
+
         return items
 
     # ------------------------------------------------------------------
     # METODI PRIVATI — VARIABLE GROUPS
     # ------------------------------------------------------------------
 
-    def _get_variable_groups(self, pipelines: list) -> tuple:
+    def _get_variable_groups(self, all_repos: list) -> tuple:
         print("[3/4] Estrazione variables e secrets...")
-
-        # tutte le repo uniche del progetto — usate per duplicare needs_review=TRUE
-        all_repos = self._get_all_repo_names(pipelines)
 
         url = f"{self.base_path}/_apis/distributedtask/variablegroups?api-version=7.1"
         raw = self._get_all_pages(url)
@@ -252,14 +300,9 @@ class ADOExtractor:
             repo_name = self._vg_to_repo.get(vg_name, "")
             needs_review = repo_name == ""
 
+            target_repos = all_repos if needs_review else [repo_name]
+
             for name, v in vg.get("variables", {}).items():
-
-                if needs_review:
-                    # duplica su tutte le repo del progetto
-                    target_repos = all_repos if all_repos else [""]
-                else:
-                    target_repos = [repo_name]
-
                 for target_repo in target_repos:
                     base = {
                         "repo_name": target_repo,
@@ -267,7 +310,6 @@ class ADOExtractor:
                         "env_name": "",
                         "variable_group_id": vg_id,
                         "variable_group_name": vg_name,
-                        "needs_review": "TRUE" if needs_review else "FALSE",
                     }
 
                     if v.get("isSecret"):
@@ -277,7 +319,11 @@ class ADOExtractor:
                             **base,
                             "var_name": name,
                             "var_value": v.get("value", "").strip('"'),
+                            "needs_review": "TRUE" if needs_review else "FALSE",
                         })
+
+        # aggiungi le variabili inline estratte durante _get_pipelines
+        vars_.extend(getattr(self, "_inline_vars", []))
 
         return vars_, secrets
 
