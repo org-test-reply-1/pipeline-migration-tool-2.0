@@ -1,5 +1,8 @@
 import os
 import csv
+import yaml
+import requests as req
+from requests.auth import HTTPBasicAuth
 from utils.api_client import APIClient
 from dotenv import load_dotenv
 
@@ -10,12 +13,19 @@ class ADOExtractor:
     """
     Estrae pipeline, environments, variables e secrets da Azure DevOps
     e li scrive in CSV nella cartella data/{org}/{project}/
+
+    Struttura CSV prodotta:
+    - pipelines.csv    : pipeline_id | pipeline_name | repo_name | pipeline_type
+    - environments.csv : repo_name | env_name
+    - variables.csv    : repo_name | level | env_name | variable_group_id | variable_group_name | var_name | var_value | needs_review
+    - secrets.csv      : repo_name | level | env_name | variable_group_id | variable_group_name | secret_name | needs_review
     """
 
     def __init__(self, token: str, org: str, project: str):
         self.org = org
         self.project = project
         self.base_path = f"{self.org}/{self.project}"
+        self.token = token
 
         self.client = APIClient(
             base_url="https://dev.azure.com",
@@ -23,39 +33,39 @@ class ADOExtractor:
             auth_type="basic",
         )
 
-        # cartella per org e project — es. data/ClusterAzureIT/ALPITOUR/
         self.data_dir = os.path.join("data", self.org, self.project)
         os.makedirs(self.data_dir, exist_ok=True)
+
+        # mappa variable_group_name -> repo_name costruita durante estrazione pipeline
+        self._vg_to_repo = {}
 
     # ------------------------------------------------------------------
     # METODO PRINCIPALE
     # ------------------------------------------------------------------
 
     def extract_all(self):
-        """Estrae tutto e scrive i 4 CSV"""
         print(f"\nEstrazione da: {self.org}/{self.project}")
         print(f"Output: {self.data_dir}")
         print("-" * 40)
 
         pipelines = self._get_pipelines()
         env_rows = self._get_environments()
-        var_rows, secret_rows = self._get_variable_groups()
+        var_rows, secret_rows = self._get_variable_groups(pipelines)
 
         self._write_csv("pipelines.csv", pipelines,
-            ["project", "pipeline_id", "pipeline_name", "repo_name"])
+            ["pipeline_id", "pipeline_name", "repo_name", "pipeline_type"])
         self._write_csv("environments.csv", env_rows,
-            ["project", "repo_name", "env_name"])
+            ["repo_name", "env_name"])
         self._write_csv("variables.csv", var_rows,
-            ["project", "repo_name", "level", "env_name", "var_name", "var_value"])
+            ["repo_name", "level", "env_name", "variable_group_id", "variable_group_name", "var_name", "var_value", "needs_review"])
         self._write_csv("secrets.csv", secret_rows,
-            ["project", "repo_name", "level", "env_name", "secret_name"])
+            ["repo_name", "level", "env_name", "variable_group_id", "variable_group_name", "secret_name", "needs_review"])
 
     # ------------------------------------------------------------------
-    # METODI PRIVATI — ESTRAZIONE
+    # METODI PRIVATI — PAGINAZIONE
     # ------------------------------------------------------------------
 
     def _get_all_pages(self, url: str) -> list:
-        """Itera le pagine ADO tramite continuationToken"""
         items = []
         while True:
             res = self.client.get(url)
@@ -69,8 +79,19 @@ class ADOExtractor:
             url = f"{url}{separator}continuationToken={continuation}"
         return items
 
+    # ------------------------------------------------------------------
+    # METODI PRIVATI — PIPELINE
+    # ------------------------------------------------------------------
+
+    def _get_pipeline_type(self, process: dict) -> str:
+        process_type = process.get("type")
+        if process_type == 2:
+            return "yaml"
+        elif process_type == 1:
+            return "classic"
+        return "unknown"
+
     def _get_repo_name_from_id(self, repo_id: str) -> str:
-        """Recupera il nome della repo dal suo ID tramite git/repositories"""
         if not repo_id:
             return ""
         url = f"{self.org}/{self.project}/_apis/git/repositories/{repo_id}?api-version=7.1"
@@ -79,32 +100,75 @@ class ADOExtractor:
             return ""
         return res.get("name", "")
 
-    def _get_repo_name(self, pipeline_detail: dict) -> str:
-        """
-        Estrae il nome della repo da una pipeline.
-        Gestisce sia pipeline YAML che pipeline classic (designer).
-        """
-        config = pipeline_detail.get("configuration", {})
-        config_type = config.get("type", "")
-
-        # Pipeline YAML — repository ha solo id, serve una seconda chiamata
-        if config_type == "yaml":
-            repo_id = config.get("repository", {}).get("id", "")
-            return self._get_repo_name_from_id(repo_id)
-
-        # Pipeline classic (designer) — nome diretto
-        if config_type == "designerJson":
-            return config.get("designerJson", {}).get("repository", {}).get("name", "")
-
-        # Fallback — prova entrambi
+    def _get_repo_name(self, detail: dict) -> str:
+        repo = detail.get("repository", {})
+        if repo.get("name"):
+            return repo.get("name", "")
+        config = detail.get("configuration", {})
         repo_id = config.get("repository", {}).get("id", "")
         if repo_id:
             return self._get_repo_name_from_id(repo_id)
+        return ""
 
-        return config.get("designerJson", {}).get("repository", {}).get("name", "")
+    def _get_yaml_content(self, repo_id: str, yaml_path: str) -> str:
+        if not repo_id or not yaml_path:
+            return ""
+        url = (
+            f"https://dev.azure.com/{self.org}/{self.project}"
+            f"/_apis/git/repositories/{repo_id}/items"
+            f"?path={yaml_path}&api-version=7.1"
+        )
+        try:
+            res = req.get(
+                url,
+                auth=HTTPBasicAuth("", self.token),
+                headers={"Accept": "text/plain"},
+                verify=False,
+                timeout=30
+            )
+            if res.status_code == 200:
+                return res.text
+        except Exception as e:
+            print(f"  [WARN] Errore lettura YAML {yaml_path}: {e}")
+        return ""
+
+    def _get_yaml_variable_groups(self, repo_id: str, yaml_path: str) -> list:
+        """Metodo 1 — cerca variable groups nel file YAML"""
+        content = self._get_yaml_content(repo_id, yaml_path)
+        if not content:
+            return []
+
+        groups = []
+        try:
+            parsed = yaml.safe_load(content)
+            if not isinstance(parsed, dict):
+                return []
+            variables = parsed.get("variables", [])
+            if isinstance(variables, list):
+                for v in variables:
+                    if isinstance(v, dict) and "group" in v:
+                        groups.append(v["group"])
+        except Exception:
+            for line in content.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("- group:"):
+                    group_name = stripped.replace("- group:", "").strip()
+                    if group_name:
+                        groups.append(group_name)
+        return groups
+
+    def _get_definition_variable_groups(self, pipeline_id: int) -> list:
+        """Metodo 2 — cerca variable groups nella definizione della pipeline"""
+        url = f"{self.base_path}/_apis/build/definitions/{pipeline_id}?api-version=7.1"
+        detail = self.client.get(url) or {}
+        return [vg.get("name", "") for vg in detail.get("variableGroups", [])]
+
+    def _get_all_repo_names(self, pipelines: list) -> list:
+        """Restituisce tutte le repo uniche del progetto dalle pipeline"""
+        repos = list({p["repo_name"] for p in pipelines if p.get("repo_name")})
+        return repos
 
     def _get_pipelines(self) -> list:
-        """Estrae tutte le pipeline con la repo collegata"""
         print("[1/4] Estrazione pipeline...")
         url = f"{self.base_path}/_apis/pipelines?api-version=7.1"
         raw = self._get_all_pages(url)
@@ -113,21 +177,43 @@ class ADOExtractor:
         for p in raw:
             pipeline_id = p.get("id")
 
-            # seconda chiamata per il dettaglio della pipeline
-            detail_url = f"{self.base_path}/_apis/pipelines/{pipeline_id}?api-version=7.1"
+            detail_url = f"{self.base_path}/_apis/build/definitions/{pipeline_id}?api-version=7.1"
             detail = self.client.get(detail_url) or {}
+
+            process = detail.get("process", {})
+            pipeline_type = self._get_pipeline_type(process)
             repo_name = self._get_repo_name(detail)
 
+            # Metodo 1 — cerca nel YAML
+            if pipeline_type == "yaml":
+                yaml_path = process.get("yamlFilename", "")
+                repo_id = detail.get("repository", {}).get("id", "")
+                if yaml_path and repo_id:
+                    groups = self._get_yaml_variable_groups(repo_id, yaml_path)
+                    for g in groups:
+                        if g not in self._vg_to_repo:
+                            self._vg_to_repo[g] = repo_name
+
+            # Metodo 2 — cerca nella definizione
+            def_groups = self._get_definition_variable_groups(pipeline_id)
+            for g in def_groups:
+                if g not in self._vg_to_repo:
+                    self._vg_to_repo[g] = repo_name
+
             items.append({
-                "project": self.project,
                 "pipeline_id": pipeline_id,
                 "pipeline_name": p.get("name"),
                 "repo_name": repo_name,
+                "pipeline_type": pipeline_type,
             })
+
         return items
 
+    # ------------------------------------------------------------------
+    # METODI PRIVATI — ENVIRONMENTS
+    # ------------------------------------------------------------------
+
     def _get_environments(self) -> list:
-        """Estrae tutti gli environments"""
         print("[2/4] Estrazione environments...")
         url = f"{self.base_path}/_apis/distributedtask/environments?api-version=7.1"
         raw = self._get_all_pages(url)
@@ -135,15 +221,21 @@ class ADOExtractor:
         items = []
         for e in raw:
             items.append({
-                "project": self.project,
-                "repo_name": "",  # ADO non collega direttamente env a repo
+                "repo_name": "",
                 "env_name": e.get("name"),
             })
         return items
 
-    def _get_variable_groups(self) -> tuple:
-        """Estrae variables e secrets dai variable groups"""
+    # ------------------------------------------------------------------
+    # METODI PRIVATI — VARIABLE GROUPS
+    # ------------------------------------------------------------------
+
+    def _get_variable_groups(self, pipelines: list) -> tuple:
         print("[3/4] Estrazione variables e secrets...")
+
+        # tutte le repo uniche del progetto — usate per duplicare needs_review=TRUE
+        all_repos = self._get_all_repo_names(pipelines)
+
         url = f"{self.base_path}/_apis/distributedtask/variablegroups?api-version=7.1"
         raw = self._get_all_pages(url)
 
@@ -151,32 +243,41 @@ class ADOExtractor:
         secrets = []
 
         for vg in raw:
-            # determina il level in base al tipo di variable group
+            vg_id = vg.get("id")
+            vg_name = vg.get("name", "")
+
             vg_type = vg.get("type", "Vsts")
-            if vg_type == "AzureKeyVault":
-                level = "organization"
-            else:
-                level = "repo"
+            level = "organization" if vg_type == "AzureKeyVault" else "repo"
+
+            repo_name = self._vg_to_repo.get(vg_name, "")
+            needs_review = repo_name == ""
 
             for name, v in vg.get("variables", {}).items():
-                base = {
-                    "project": self.project,
-                    "repo_name": "",
-                    "level": level,
-                    "env_name": "",
-                }
 
-                if v.get("isSecret"):
-                    secrets.append({
-                        **base,
-                        "secret_name": name,
-                    })
+                if needs_review:
+                    # duplica su tutte le repo del progetto
+                    target_repos = all_repos if all_repos else [""]
                 else:
-                    vars_.append({
-                        **base,
-                        "var_name": name,
-                        "var_value": v.get("value", ""),
-                    })
+                    target_repos = [repo_name]
+
+                for target_repo in target_repos:
+                    base = {
+                        "repo_name": target_repo,
+                        "level": level,
+                        "env_name": "",
+                        "variable_group_id": vg_id,
+                        "variable_group_name": vg_name,
+                        "needs_review": "TRUE" if needs_review else "FALSE",
+                    }
+
+                    if v.get("isSecret"):
+                        secrets.append({**base, "secret_name": name})
+                    else:
+                        vars_.append({
+                            **base,
+                            "var_name": name,
+                            "var_value": v.get("value", "").strip('"'),
+                        })
 
         return vars_, secrets
 
@@ -185,12 +286,10 @@ class ADOExtractor:
     # ------------------------------------------------------------------
 
     def _write_csv(self, filename: str, rows: list, keys: list):
-        """Scrive un CSV con le colonne specificate"""
         path = os.path.join(self.data_dir, filename)
 
         if not rows:
             print(f"  [SKIP] {filename} — nessun dato")
-            # crea file vuoto con solo header
             with open(path, "w", newline="", encoding="utf-8") as f:
                 writer = csv.DictWriter(f, fieldnames=keys, delimiter="|")
                 writer.writeheader()
