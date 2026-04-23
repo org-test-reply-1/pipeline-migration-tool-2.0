@@ -1,8 +1,10 @@
+import re
+import os
 from utils.api_client import APIClient
 from dotenv import load_dotenv
-import os
 
 load_dotenv()
+
 
 class GitHubSetter:
 
@@ -15,7 +17,28 @@ class GitHubSetter:
         )
         print(f"[GitHubSetter] Inizializzato per org: {self.org}")
 
+    # ------------------------------------------------------------------
+    # METODI PRIVATI
+    # ------------------------------------------------------------------
+
+    def _normalize_repo_name(self, name: str) -> str:
+        """
+        Normalizza il nome della repo per GitHub.
+        GitHub non accetta spazi e caratteri speciali.
+        Es. 'VMSS - Infrastructure' -> 'vmss-infrastructure'
+        """
+        name = name.lower()
+        name = re.sub(r'[^a-z0-9-]', '-', name)  # sostituisce tutto tranne lettere, numeri e trattini
+        name = re.sub(r'-+', '-', name)            # rimuove trattini multipli consecutivi
+        name = name.strip('-')                     # rimuove trattini iniziali e finali
+        return name
+
+    # ------------------------------------------------------------------
+    # METODI PUBBLICI
+    # ------------------------------------------------------------------
+
     def create_repo(self, repo_name: str, visibility: str = "private"):
+        repo_name = self._normalize_repo_name(repo_name)
         print(f"\n[CREATE REPO] {repo_name}")
         self.client.post(f"orgs/{self.org}/repos", {
             "name": repo_name,
@@ -24,10 +47,12 @@ class GitHubSetter:
         })
 
     def create_environment(self, repo: str, env_name: str):
+        repo = self._normalize_repo_name(repo)
         print(f"[CREATE ENV] {env_name}")
         self.client.put(f"repos/{self.org}/{repo}/environments/{env_name}")
 
     def create_repo_variable(self, repo: str, name: str, value: str):
+        repo = self._normalize_repo_name(repo)
         print(f"[CREATE VAR - repo] {name} = {value}")
         self.client.post(f"repos/{self.org}/{repo}/actions/variables", {
             "name": name,
@@ -35,6 +60,7 @@ class GitHubSetter:
         })
 
     def create_env_variable(self, repo: str, env_name: str, name: str, value: str):
+        repo = self._normalize_repo_name(repo)
         print(f"[CREATE VAR - env:{env_name}] {name} = {value}")
         self.client.post(f"repos/{self.org}/{repo}/environments/{env_name}/variables", {
             "name": name,
@@ -71,5 +97,3 @@ class GitHubSetter:
         print(f"\n{'='*60}")
         print("Migrazione completata!")
         print(f"{'='*60}")
-
-
