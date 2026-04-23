@@ -46,6 +46,7 @@ def main():
             print(f"\n--- Migrazione {org}/{project} — {len(repos)} repos ---")
 
             for repo in repos:
+                key = (project, repo)
                 print(f"\n  [REPO] {repo}")
 
                 if args.dry_run:
@@ -54,7 +55,7 @@ def main():
                     setter.create_repo(repo)
 
                 # crea environments
-                envs = project_data["repos_env"].get(repo, [])
+                envs = project_data["repos_env"].get(key, [])
                 for env in envs:
                     if args.dry_run:
                         print(f"    [DRY RUN] create_environment({repo}, {env})")
@@ -62,7 +63,7 @@ def main():
                         setter.create_environment(repo, env)
 
                 # crea variables
-                variables = project_data["repos_var"].get(repo, [])
+                variables = project_data["repos_var"].get(key, [])
                 for var in variables:
                     if var["level"] == "repo":
                         if args.dry_run:
@@ -75,8 +76,8 @@ def main():
                         else:
                             setter.create_env_variable(repo, var["env_name"], var["name"], var["value"])
 
-                # crea secrets — solo il nome, valore da inserire manualmente
-                secrets = project_data["repos_secrets"].get(repo, [])
+                # secrets — solo log per ora
+                secrets = project_data["repos_secrets"].get(key, [])
                 for secret in secrets:
                     print(f"    [SKIP] Secret {secret['name']} — inserire valore manualmente su GitHub")
 
@@ -87,7 +88,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
-

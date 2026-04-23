@@ -16,27 +16,23 @@ class PipelineDataReader:
         reader = PipelineDataReader("data", "ClusterAzureIT", "Alpitour")
         data = reader.build()
 
-    Strutture dati prodotte per ogni project:
+    Strutture dati prodotte:
     {
         "ClusterAzureIT": {
             "Alpitour": {
                 "repos_per_prj":  Dict[str, List[str]],
-                "repos_env":      Dict[str, List[str]],
-                "repos_var":      Dict[str, List[Dict]],
-                "repos_secrets":  Dict[str, List[Dict]],
-            },
-            "Rina": { ... }
+                "repos_env":      Dict[Tuple[str,str], List[str]],
+                "repos_var":      Dict[Tuple[str,str], List[Dict]],
+                "repos_secrets":  Dict[Tuple[str,str], List[Dict]],
+            }
         }
     }
+
+    Le chiavi di repos_env, repos_var e repos_secrets sono tuple (project, repo_name)
+    per disambiguare repo con lo stesso nome in progetti diversi.
     """
 
     def __init__(self, data_dir: str, org: str, project: str = None):
-        """
-        data_dir : cartella root dei CSV — es. "data"
-        org      : nome organizzazione — es. "ClusterAzureIT"
-        project  : nome progetto (opzionale) — es. "Alpitour"
-                   se None legge tutti i project dell'org
-        """
         self.data_dir = data_dir
         self.org = org
         self.project = project
@@ -46,17 +42,11 @@ class PipelineDataReader:
     # ------------------------------------------------------------------
 
     def build(self) -> dict:
-        """
-        Costruisce le strutture dati da tutti i project dell'org
-        o solo dal project specificato.
-        """
         result = {self.org: {}}
 
         if self.project:
-            # legge solo il project specificato
             projects = [self.project]
         else:
-            # scopre automaticamente tutti i project dell'org
             projects = self._discover_projects()
 
         for project in projects:
@@ -71,7 +61,6 @@ class PipelineDataReader:
     # ------------------------------------------------------------------
 
     def _discover_projects(self) -> list:
-        """Scopre tutti i project disponibili nella cartella dell'org"""
         org_path = os.path.join(self.data_dir, self.org)
         if not os.path.exists(org_path):
             print(f"  [WARN] Cartella non trovata: {org_path}")
@@ -89,7 +78,6 @@ class PipelineDataReader:
     # ------------------------------------------------------------------
 
     def _build_project(self, project: str) -> dict:
-        """Costruisce le strutture dati per un singolo project"""
         project_dir = os.path.join(self.data_dir, self.org, project)
 
         pipelines    = self._read_csv(project_dir, "pipelines.csv")
@@ -109,7 +97,6 @@ class PipelineDataReader:
     # ------------------------------------------------------------------
 
     def _read_csv(self, directory: str, filename: str) -> list:
-        """Legge un CSV e restituisce lista di dizionari"""
         path = os.path.join(directory, filename)
         if not os.path.exists(path):
             print(f"  [WARN] {filename} non trovato in {directory}")
@@ -144,52 +131,53 @@ class PipelineDataReader:
 
     def _build_repos_env(self, environments: list) -> dict:
         """
-        Costruisce la mappa repo -> lista environments.
+        Costruisce la mappa (project, repo) -> lista environments.
 
         Esempio:
-        {"VMSS": ["QLT", "QLT_Approval"]}
+        {("Alpitour", "VMSS"): ["QLT", "QLT_Approval"]}
         """
         result = {}
         for row in environments:
-            repo = row.get("repo_name", "").strip()
-            env = row.get("env_name", "").strip()
+            project = row.get("project", "").strip()
+            repo    = row.get("repo_name", "").strip()
+            env     = row.get("env_name", "").strip()
             if not repo or not env:
                 continue
-            if repo not in result:
-                result[repo] = []
-            if env not in result[repo]:
-                result[repo].append(env)
+            key = (project, repo)
+            if key not in result:
+                result[key] = []
+            if env not in result[key]:
+                result[key].append(env)
         return result
 
     def _build_repos_var(self, variables: list) -> dict:
         """
-        Costruisce la mappa repo -> lista variables.
+        Costruisce la mappa (project, repo) -> lista variables.
 
         Esempio:
         {
-            "VMSS": [
+            ("Alpitour", "VMSS"): [
                 {"name": "galleryImageDefinitionName", "value": "SpecializedImages", "level": "repo", "env_name": ""}
             ]
         }
         """
         result = {}
         for row in variables:
-            repo = row.get("repo_name", "").strip()
-            if not repo:
-                continue
-
+            project   = row.get("project", "").strip()
+            repo      = row.get("repo_name", "").strip()
             var_name  = row.get("var_name", "").strip()
             var_value = row.get("var_value", "").strip()
             level     = row.get("level", "repo").strip()
             env_name  = row.get("env_name", "").strip()
 
-            if not var_name:
+            if not repo or not var_name:
                 continue
 
-            if repo not in result:
-                result[repo] = []
+            key = (project, repo)
+            if key not in result:
+                result[key] = []
 
-            result[repo].append({
+            result[key].append({
                 "name":     var_name,
                 "value":    var_value,
                 "level":    level,
@@ -200,32 +188,31 @@ class PipelineDataReader:
 
     def _build_repos_secrets(self, secrets: list) -> dict:
         """
-        Costruisce la mappa repo -> lista secrets.
+        Costruisce la mappa (project, repo) -> lista secrets.
 
         Esempio:
         {
-            "VMSS": [
+            ("Alpitour", "VMSS"): [
                 {"name": "AZURE_CREDENTIALS", "level": "repo", "env_name": ""}
             ]
         }
         """
         result = {}
         for row in secrets:
-            repo = row.get("repo_name", "").strip()
-            if not repo:
-                continue
-
+            project     = row.get("project", "").strip()
+            repo        = row.get("repo_name", "").strip()
             secret_name = row.get("secret_name", "").strip()
             level       = row.get("level", "repo").strip()
             env_name    = row.get("env_name", "").strip()
 
-            if not secret_name:
+            if not repo or not secret_name:
                 continue
 
-            if repo not in result:
-                result[repo] = []
+            key = (project, repo)
+            if key not in result:
+                result[key] = []
 
-            result[repo].append({
+            result[key].append({
                 "name":     secret_name,
                 "level":    level,
                 "env_name": env_name,
