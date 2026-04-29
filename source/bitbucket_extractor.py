@@ -741,12 +741,24 @@ class BitbucketExtractor:
         return Counter(sequences)
 
     def _count_groovy_calls(self, all_groovy: list) -> Counter:
+        """
+        Conta quante volte ogni Groovy viene chiamato INLINE come funzione
+        da altri Groovy — ovvero con la sintassi nome() o nome(args).
+        Questo identifica le vere Composite Actions: funzioni riutilizzabili
+        chiamate come step inline, non pipeline triggerate con build job:.
+        Esempi validi: init(), dataload_sh(script), setBuildName()
+        Esempi esclusi: build job: acpload, stage(acpload), // acpload
+        """
         call_counts = Counter()
         for f in all_groovy:
             content = f.get("content", "")
             for other_f in all_groovy:
+                if other_f["path"] == f["path"]:
+                    continue
                 other_name = os.path.basename(other_f["path"]).replace(".groovy", "")
-                if re.search(rf"\b{re.escape(other_name)}\b", content) and other_f["path"] != f["path"]:
+                # cerca solo chiamate come funzione: nome( oppure nome {
+                # NON semplice presenza del nome nel testo
+                if re.search(rf"\b{re.escape(other_name)}\s*[\({{]", content):
                     call_counts[other_f["path"]] += 1
         return call_counts
 
