@@ -800,7 +800,7 @@ class BitbucketExtractor:
         for var in env_variables:
             if var in repo_var_map:
                 return repo_var_map[var]
-        return "ops-code-n1"
+        return "operations"
 
     def _extract_notification_targets(self, content: str) -> list:
         """Estrae destinatari notifiche (email e webhook Teams) dal contenuto Groovy."""
@@ -890,7 +890,10 @@ class BitbucketExtractor:
             dynamic_secrets = [c for c in raw_creds if "${" in c or "+" in c]
 
             # determina repo applicativa
-            app_repo = self._detect_app_repo(parsed.get("env_variables", []), global_vars)
+            if "sharedlib/vars" in path:
+                app_repo = "platform"
+            else:
+                app_repo = self._detect_app_repo(parsed.get("env_variables", []), global_vars)
 
             # notifica con destinatari
             notif_targets = self._extract_notification_targets(content)
