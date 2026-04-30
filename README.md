@@ -159,7 +159,7 @@ Mapping strutturato pronto per il provisioning:
 
 ### `github_mapping.csv`
 
-Versione piatta del mapping per analisi in Excel/Google Sheets. Una riga per pipeline con colonne: `repo`, `file`, `github_type`, `reason`, `stages`, `environments`.
+Versione piatta del mapping per analisi in Excel/Google Sheets. Una riga per pipeline con colonne: `source` (path Groovy originale), `app_repo` (repository GitHub di destinazione), `type` (composite_action / reusable_workflow / workflow), `target` (path GitHub Actions), `domain` (hclcommerce / apim / operations / platform / shared-library), `has_qa_approval`, `uses_kubernetes`, `uses_azure`, `notification_type`.
 
 ### `cache_index.json`
 
