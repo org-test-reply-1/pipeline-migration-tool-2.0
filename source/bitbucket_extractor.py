@@ -1120,3 +1120,5 @@ class BitbucketExtractor:
             print(f"  [WARN] Impossibile scrivere il CSV: {e}")
 
         return mapping
+
+    
